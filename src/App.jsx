@@ -3,6 +3,8 @@ import { io } from 'socket.io-client';
 
 const socket = io('http://localhost:3001', { autoConnect: false });
 
+const DEFAULT_GUESS = { r: 128, g: 128, b: 128 };
+
 function App() {
   const canvasRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -15,7 +17,7 @@ function App() {
   const [imageDataUrl, setImageDataUrl] = useState('');
   const [point, setPoint] = useState(null);
   const [answerRgb, setAnswerRgb] = useState({ r: 0, g: 0, b: 0 });
-  const [guessRgb, setGuessRgb] = useState({ r: 128, g: 128, b: 128 });
+  const [guessRgb, setGuessRgb] = useState(DEFAULT_GUESS);
   const [error, setError] = useState('');
   const [roomState, setRoomState] = useState(null);
   const [isConnected, setIsConnected] = useState(false);
@@ -58,6 +60,10 @@ function App() {
   const hasGuessed = useMemo(() => {
     return currentRound?.guesses?.some((guess) => guess.playerId === playerId);
   }, [currentRound, playerId]);
+
+  useEffect(() => {
+    setGuessRgb(DEFAULT_GUESS);
+  }, [currentRound?.id]);
 
   const handleCreateRoom = () => {
     socket.emit('create-room', { hostName: playerName || 'Host' });
@@ -133,9 +139,16 @@ function App() {
     socket.emit('start-next-round');
   };
 
-  const previewStyle = {
-    background: `rgb(${guessRgb.r}, ${guessRgb.g}, ${guessRgb.b})`
-  };
+  const guessedCount = currentRound?.guesses?.length || 0;
+  const totalPlayers = roomState?.players?.length || 0;
+
+  let screen = 'lobby';
+  if (joinedRoom) {
+    if (roomState?.status === 'guessing') screen = 'guessing';
+    else if (roomState?.status === 'revealed') screen = 'reveal';
+    else if (isHost) screen = 'host-setup';
+    else screen = 'waiting';
+  }
 
   return (
     <div className="app-shell">
@@ -143,40 +156,42 @@ function App() {
         <div>
           <p className="eyebrow">Mobile-first multiplayer game</p>
           <h1>RGBLeague</h1>
-          <p>Host captures a wall or building color and let players guess the RGB value.</p>
         </div>
         <div className="status-pill">{isConnected ? 'Live' : 'Offline'}</div>
       </header>
 
-      <section className="panel">
-        <h2>Join or host a room</h2>
-        <input value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Your name" />
-        <div className="row">
-          <input value={roomCode} onChange={(e) => setRoomCode(e.target.value.toUpperCase())} placeholder="Room code" />
-          <button onClick={handleJoinRoom}>Join</button>
-        </div>
-        <button className="secondary" onClick={handleCreateRoom}>Create room</button>
-        {error ? <p className="error">{error}</p> : null}
-      </section>
+      {screen === 'lobby' ? (
+        <section className="panel">
+          <h2>Join or host a room</h2>
+          <input value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Your name" />
+          <div className="row">
+            <input value={roomCode} onChange={(e) => setRoomCode(e.target.value.toUpperCase())} placeholder="Room code" />
+            <button onClick={handleJoinRoom}>Join</button>
+          </div>
+          <button className="secondary" onClick={handleCreateRoom}>Create room</button>
+          {error ? <p className="error">{error}</p> : null}
+        </section>
+      ) : null}
 
-      {joinedRoom ? (
+      {screen === 'waiting' ? (
         <section className="panel">
           <h2>Room {joinedRoom}</h2>
-          <p>Players connected: {roomState?.players?.length || 0}</p>
+          <p className="hint">Waiting for the host to set up the next round…</p>
           <ul className="player-list">
             {(roomState?.players || []).map((player) => (
               <li key={player.id}>
-                <span>{player.name}</span>
+                <span>{player.name}{player.role === 'host' ? ' (host)' : ''}</span>
                 <strong>{player.totalScore}</strong>
               </li>
             ))}
           </ul>
+          {error ? <p className="error">{error}</p> : null}
         </section>
       ) : null}
 
-      {isHost && joinedRoom ? (
+      {screen === 'host-setup' ? (
         <section className="panel">
-          <h2>Host setup</h2>
+          <h2>Room {joinedRoom} · Host setup</h2>
           <input ref={fileInputRef} type="file" accept="image/*" capture="environment" onChange={handleFileChange} />
           <p className="hint">Take a photo or upload one, then tap the target point.</p>
           {selectedImage ? (
@@ -216,59 +231,69 @@ function App() {
             </div>
           ) : null}
 
-          <button onClick={handleHostSubmitRound}>Publish round</button>
-          {currentRound?.revealed ? <button onClick={handleNextRound}>Next round</button> : null}
+          <button onClick={handleHostSubmitRound}>Publish round &amp; start guessing</button>
+          {error ? <p className="error">{error}</p> : null}
         </section>
       ) : null}
 
-      {!isHost && joinedRoom ? (
+      {screen === 'guessing' && currentRound ? (
         <section className="panel">
           <h2>Guess the color</h2>
-          {currentRound && currentRound.photo ? (
-            <div className="image-wrapper">
-              <img src={currentRound.photo} alt="Guess target" />
-            </div>
-          ) : (
-            <p>Waiting for host to create a round…</p>
-          )}
+          <div className="image-wrapper">
+            <img src={currentRound.photo} alt="Guess target" />
+          </div>
 
-          {currentRound && currentRound.photo ? (
-            <div className="picker">
-              <label>R <input type="range" min="0" max="255" value={guessRgb.r} onChange={(e) => setGuessRgb({ ...guessRgb, r: Number(e.target.value) })} /></label>
-              <label>G <input type="range" min="0" max="255" value={guessRgb.g} onChange={(e) => setGuessRgb({ ...guessRgb, g: Number(e.target.value) })} /></label>
-              <label>B <input type="range" min="0" max="255" value={guessRgb.b} onChange={(e) => setGuessRgb({ ...guessRgb, b: Number(e.target.value) })} /></label>
-              <div className="swatch" style={previewStyle} />
-              <p>Current guess: {guessRgb.r}, {guessRgb.g}, {guessRgb.b}</p>
-              <button onClick={handleGuessSubmit}>{hasGuessed ? 'Update guess' : 'Submit guess'}</button>
-            </div>
-          ) : null}
+          <div className="picker">
+            <label>R <input type="range" min="0" max="255" value={guessRgb.r} onChange={(e) => setGuessRgb({ ...guessRgb, r: Number(e.target.value) })} /></label>
+            <label>G <input type="range" min="0" max="255" value={guessRgb.g} onChange={(e) => setGuessRgb({ ...guessRgb, g: Number(e.target.value) })} /></label>
+            <label>B <input type="range" min="0" max="255" value={guessRgb.b} onChange={(e) => setGuessRgb({ ...guessRgb, b: Number(e.target.value) })} /></label>
+            <button onClick={handleGuessSubmit}>{hasGuessed ? 'Update guess' : 'Submit guess'}</button>
+            {hasGuessed ? <p className="hint">Guess locked in — feel free to keep adjusting and resubmit.</p> : null}
+          </div>
+          {error ? <p className="error">{error}</p> : null}
 
-          {currentRound && currentRound.revealed ? (
-            <div className="answer-box">
-              <p>Actual RGB: {currentRound.answerRgb.r}, {currentRound.answerRgb.g}, {currentRound.answerRgb.b}</p>
-              <div className="swatch" style={{ background: `rgb(${currentRound.answerRgb.r}, ${currentRound.answerRgb.g}, ${currentRound.answerRgb.b})` }} />
+          {isHost ? (
+            <div className="admin-controls">
+              <p className="hint">{guessedCount} / {totalPlayers} players have guessed.</p>
+              <button className="secondary" onClick={handleReveal}>Reveal round to everyone</button>
             </div>
           ) : null}
         </section>
       ) : null}
 
-      {roomState && roomState.currentRound?.revealed ? (
+      {screen === 'reveal' && currentRound ? (
         <section className="panel">
           <h2>Round results</h2>
+          <div className="image-wrapper">
+            <img src={currentRound.photo} alt="Revealed target" />
+          </div>
+          <div className="answer-box">
+            <p>Actual RGB: {currentRound.answerRgb.r}, {currentRound.answerRgb.g}, {currentRound.answerRgb.b}</p>
+            <div className="swatch" style={{ background: `rgb(${currentRound.answerRgb.r}, ${currentRound.answerRgb.g}, ${currentRound.answerRgb.b})` }} />
+          </div>
           <ol>
-            {(roomState.currentRound.guesses || []).sort((a, b) => (b.score || 0) - (a.score || 0)).map((guess) => (
+            {(currentRound.guesses || []).slice().sort((a, b) => (b.score || 0) - (a.score || 0)).map((guess) => (
               <li key={guess.playerId}>
                 {guess.playerName}: {guess.score ?? 0} pts (distance {guess.distance?.toFixed(1) || 'n/a'})
               </li>
             ))}
           </ol>
-          {isHost ? <button onClick={handleReveal}>Reveal round</button> : null}
-        </section>
-      ) : null}
-
-      {isHost && currentRound && !currentRound.revealed ? (
-        <section className="panel">
-          <button onClick={handleReveal}>Reveal round</button>
+          <h3>Leaderboard</h3>
+          <ul className="player-list">
+            {(roomState?.players || []).map((player) => (
+              <li key={player.id}>
+                <span>{player.name}{player.role === 'host' ? ' (host)' : ''}</span>
+                <strong>{player.totalScore}</strong>
+              </li>
+            ))}
+          </ul>
+          {isHost ? (
+            <div className="admin-controls">
+              <button onClick={handleNextRound}>Next phase → new round</button>
+            </div>
+          ) : (
+            <p className="hint">Waiting for host to start the next round…</p>
+          )}
         </section>
       ) : null}
     </div>
