@@ -1,12 +1,75 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 
-const socket = io('http://localhost:3001', { autoConnect: false });
+// Dev: talk to the standalone server via whatever host loaded this page (so LAN devices work, not just localhost).
+// Prod: frontend (GitHub Pages) and backend (Render) are different origins, so the backend URL must be
+// baked in at build time via VITE_SERVER_URL. Falls back to same-origin for single-service deployments.
+const socketUrl = import.meta.env.DEV
+  ? `http://${window.location.hostname}:3001`
+  : import.meta.env.VITE_SERVER_URL || window.location.origin;
+const socket = io(socketUrl, { autoConnect: false });
 
 const DEFAULT_GUESS = { r: 128, g: 128, b: 128 };
+const MAX_PHOTO_DIMENSION = 1000;
+
+// With object-fit: contain, the image is letterboxed (not cropped) inside its box whenever the box's
+// aspect ratio doesn't match the photo's. Any click-to-pixel or marker-position math has to account for
+// that empty margin, or it silently drifts off the actual photo content whenever the aspect ratios differ.
+function getContainRect(box, natural) {
+  const boxRatio = box.width / box.height;
+  const natRatio = natural.width / natural.height;
+  let width, height;
+  if (natRatio > boxRatio) {
+    width = box.width;
+    height = box.width / natRatio;
+  } else {
+    height = box.height;
+    width = box.height * natRatio;
+  }
+  return { offsetX: (box.width - width) / 2, offsetY: (box.height - height) / 2, width, height };
+}
+
+// Keeps a marker's CSS position (as % of the image element's box) in sync with a content-relative
+// point (xPct/yPct as fractions of the actual photo), recomputing whenever the image loads or the
+// viewport resizes — needed because the letterbox margin changes with container size.
+function useMarkerStyle(imgRef, point, loadKey) {
+  const [style, setStyle] = useState(null);
+
+  useEffect(() => {
+    if (!point) {
+      setStyle(null);
+      return undefined;
+    }
+
+    const img = imgRef.current;
+    if (!img) return undefined;
+
+    const compute = () => {
+      if (!img.naturalWidth || !img.naturalHeight) return;
+      const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const content = getContainRect(rect, { width: img.naturalWidth, height: img.naturalHeight });
+      const leftPx = content.offsetX + point.xPct * content.width;
+      const topPx = content.offsetY + point.yPct * content.height;
+      setStyle({ left: `${(leftPx / rect.width) * 100}%`, top: `${(topPx / rect.height) * 100}%` });
+    };
+
+    if (img.complete) compute();
+    img.addEventListener('load', compute);
+    window.addEventListener('resize', compute);
+    return () => {
+      img.removeEventListener('load', compute);
+      window.removeEventListener('resize', compute);
+    };
+  }, [imgRef, point?.xPct, point?.yPct, loadKey]);
+
+  return style;
+}
 
 function App() {
-  const canvasRef = useRef(null);
+  const hostImageRef = useRef(null);
+  const guessImageRef = useRef(null);
+  const revealImageRef = useRef(null);
   const fileInputRef = useRef(null);
   const [playerName, setPlayerName] = useState('');
   const [roomCode, setRoomCode] = useState('');
@@ -14,7 +77,6 @@ function App() {
   const [role, setRole] = useState('guest');
   const [playerId, setPlayerId] = useState('');
   const [selectedImage, setSelectedImage] = useState('');
-  const [imageDataUrl, setImageDataUrl] = useState('');
   const [point, setPoint] = useState(null);
   const [answerRgb, setAnswerRgb] = useState({ r: 0, g: 0, b: 0 });
   const [guessRgb, setGuessRgb] = useState(DEFAULT_GUESS);
@@ -65,6 +127,10 @@ function App() {
     setGuessRgb(DEFAULT_GUESS);
   }, [currentRound?.id]);
 
+  const hostMarkerStyle = useMarkerStyle(hostImageRef, point, selectedImage);
+  const guessMarkerStyle = useMarkerStyle(guessImageRef, currentRound?.point, currentRound?.photo);
+  const revealMarkerStyle = useMarkerStyle(revealImageRef, currentRound?.point, currentRound?.photo);
+
   const handleCreateRoom = () => {
     socket.emit('create-room', { hostName: playerName || 'Host' });
   };
@@ -76,11 +142,23 @@ function App() {
   const readImageFile = (file) => {
     const reader = new FileReader();
     reader.onload = () => {
-      const dataUrl = reader.result;
-      setImageDataUrl(dataUrl);
-      setSelectedImage(dataUrl);
-      setPoint(null);
-      setAnswerRgb({ r: 0, g: 0, b: 0 });
+      const img = new Image();
+      img.onload = () => {
+        // Phone camera photos can be several MB as base64 — well past Socket.IO's message limits and
+        // slow to broadcast to every player. Downscale once here; the host samples color from this
+        // same resized image, so what they tap is exactly what guessers see.
+        const scale = Math.min(1, MAX_PHOTO_DIMENSION / Math.max(img.width, img.height));
+        const width = Math.round(img.width * scale);
+        const height = Math.round(img.height * scale);
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+        setSelectedImage(canvas.toDataURL('image/jpeg', 0.85));
+        setPoint(null);
+        setAnswerRgb({ r: 0, g: 0, b: 0 });
+      };
+      img.src = reader.result;
     };
     reader.readAsDataURL(file);
   };
@@ -91,19 +169,31 @@ function App() {
   };
 
   const handleImageClick = (event) => {
-    if (!imageDataUrl || !canvasRef.current) return;
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d');
-    const rect = canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const pixelX = Math.floor(x * scaleX);
-    const pixelY = Math.floor(y * scaleY);
+    const img = hostImageRef.current;
+    if (!img || !img.naturalWidth) return;
+
+    const rect = img.getBoundingClientRect();
+    const content = getContainRect(rect, { width: img.naturalWidth, height: img.naturalHeight });
+    const localX = event.clientX - rect.left - content.offsetX;
+    const localY = event.clientY - rect.top - content.offsetY;
+    if (localX < 0 || localY < 0 || localX > content.width || localY > content.height) {
+      return; // tapped the letterbox margin, not the photo itself
+    }
+
+    const xPct = localX / content.width;
+    const yPct = localY / content.height;
+
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = img.naturalWidth;
+    sampleCanvas.height = img.naturalHeight;
+    const ctx = sampleCanvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, sampleCanvas.width, sampleCanvas.height);
+
+    const pixelX = Math.min(sampleCanvas.width - 1, Math.floor(xPct * sampleCanvas.width));
+    const pixelY = Math.min(sampleCanvas.height - 1, Math.floor(yPct * sampleCanvas.height));
     const imageData = ctx.getImageData(pixelX, pixelY, 1, 1).data;
-    const nextPoint = { x: pixelX, y: pixelY };
-    setPoint(nextPoint);
+
+    setPoint({ x: pixelX, y: pixelY, xPct, yPct });
     setAnswerRgb({ r: imageData[0], g: imageData[1], b: imageData[2] });
   };
 
@@ -193,42 +283,22 @@ function App() {
         <section className="panel">
           <h2>Room {joinedRoom} · Host setup</h2>
           <input ref={fileInputRef} type="file" accept="image/*" capture="environment" onChange={handleFileChange} />
-          <p className="hint">Take a photo or upload one, then tap the target point.</p>
+          <p className="hint">Take a photo or upload one, then tap the target point. You'll guess blind too — the color itself stays hidden from you.</p>
           {selectedImage ? (
             <div className="image-wrapper">
-              <canvas
-                ref={canvasRef}
-                width={360}
-                height={480}
+              <img
+                ref={hostImageRef}
+                className="pickable-image"
+                src={selectedImage}
+                alt="Tap to mark the target point"
                 onClick={handleImageClick}
               />
-            </div>
-          ) : null}
-
-          {selectedImage ? (
-            <div className="preview-box">
-              <img src={selectedImage} alt="Selected preview" onLoad={() => {
-                const canvas = canvasRef.current;
-                const ctx = canvas.getContext('2d');
-                const img = new Image();
-                img.src = selectedImage;
-                img.onload = () => {
-                  const width = 360;
-                  const height = Math.round((img.height / img.width) * width);
-                  canvas.width = width;
-                  canvas.height = height;
-                  ctx.drawImage(img, 0, 0, width, height);
-                };
-              }} />
+              {hostMarkerStyle ? <div className="target-marker" style={hostMarkerStyle} /> : null}
             </div>
           ) : null}
 
           {point ? (
-            <div className="answer-box">
-              <p>Selected point: {point.x}, {point.y}</p>
-              <p>Answer RGB: {answerRgb.r}, {answerRgb.g}, {answerRgb.b}</p>
-              <div className="swatch" style={{ background: `rgb(${answerRgb.r}, ${answerRgb.g}, ${answerRgb.b})` }} />
-            </div>
+            <p className="hint">Target point set — tap elsewhere on the photo to move it.</p>
           ) : null}
 
           <button onClick={handleHostSubmitRound}>Publish round &amp; start guessing</button>
@@ -240,7 +310,16 @@ function App() {
         <section className="panel">
           <h2>Guess the color</h2>
           <div className="image-wrapper">
-            <img src={currentRound.photo} alt="Guess target" />
+            <img ref={guessImageRef} src={currentRound.photo} alt="Guess target" />
+            {guessMarkerStyle ? <div className="target-marker" style={guessMarkerStyle} /> : null}
+          </div>
+
+          <div className="target-swatch-block">
+            <p className="hint">Match this color:</p>
+            <div
+              className="swatch"
+              style={{ background: `rgb(${currentRound.answerRgb.r}, ${currentRound.answerRgb.g}, ${currentRound.answerRgb.b})` }}
+            />
           </div>
 
           <div className="picker">
@@ -265,7 +344,8 @@ function App() {
         <section className="panel">
           <h2>Round results</h2>
           <div className="image-wrapper">
-            <img src={currentRound.photo} alt="Revealed target" />
+            <img ref={revealImageRef} src={currentRound.photo} alt="Revealed target" />
+            {revealMarkerStyle ? <div className="target-marker" style={revealMarkerStyle} /> : null}
           </div>
           <div className="answer-box">
             <p>Actual RGB: {currentRound.answerRgb.r}, {currentRound.answerRgb.g}, {currentRound.answerRgb.b}</p>

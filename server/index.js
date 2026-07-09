@@ -1,7 +1,12 @@
+import path from 'path';
+import { fileURLToPath } from 'url';
 import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.join(__dirname, '../dist');
 
 const app = express();
 app.use(cors());
@@ -11,8 +16,12 @@ app.get('/health', (_req, res) => {
   res.json({ ok: true });
 });
 
+// Serves the Vite build output so the same service hosts both the API/socket and the client in production.
+app.use(express.static(distDir));
+
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
+  maxHttpBufferSize: 20 * 1024 * 1024,
   cors: {
     origin: '*'
   }
